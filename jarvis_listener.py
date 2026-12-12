@@ -222,7 +222,7 @@ on run argv
                     set index of w to 1
                     delay 0.8
                     set r to execute t javascript jsCode
-                    return (i as text) & "|" & r
+                    return (URL of t) & "|" & r
                 end if
                 set i to i + 1
             end repeat
@@ -237,21 +237,12 @@ end run
 READ_SCRIPT = """
 on run argv
     set jsCode to item 1 of argv
-    set tabIdx to 0
-    if (count of argv) > 1 then set tabIdx to (item 2 of argv) as integer
+    set wantUrl to ""
+    if (count of argv) > 1 then set wantUrl to item 2 of argv
     tell application "Google Chrome"
-        if tabIdx > 0 and (count of windows) > 0 then
-            set w1 to window 1
-            if (count of tabs of w1) >= tabIdx then
-                set t1 to tab tabIdx of w1
-                if URL of t1 contains "muse.ai" then
-                    return execute t1 javascript jsCode
-                end if
-            end if
-        end if
         repeat with w in windows
             repeat with t in tabs of w
-                if URL of t contains "muse.ai" then
+                if wantUrl is not "" and (URL of t) is wantUrl then
                     return execute t javascript jsCode
                 end if
             end repeat
@@ -261,7 +252,12 @@ on run argv
 end run
 """
 
-DELIVERED_TAB = {"index": 0}
+DELIVERED_TAB = {"url": ""}
+
+# While the Mac is speaking an answer, the microphone hears it back.
+# Recognition is paused until this timestamp so the assistant does not
+# transcribe (or react to) its own voice.
+SPEAKING = {"until": 0.0}
 
 
 def probe_answer(question: str) -> None:
@@ -289,10 +285,12 @@ def probe_answer(question: str) -> None:
         "if(t.length>=5&&t.length<=8000)els.push({e:e,t:t});});"
         "var qi=-1,qlen=1e9;"
         "els.forEach(function(o,i){"
-        "if(o.t.indexOf(q)>=0&&o.t.length<qlen){qlen=o.t.length;qi=i;}});"
+        "if(o.e.closest('nav,aside'))return;"
+        "if(o.t.indexOf(q)>=0&&o.t.length<=qlen){qlen=o.t.length;qi=i;}});"
         "if(qi<0)return JSON.stringify({found:false});"
         "for(var i=qi+1;i<els.length;i++){"
         "var t=els[i].t;"
+        "if(els[i].e.closest('nav,aside'))continue;"
         "if(t.length>=10&&t.indexOf(q)<0){"
         "return JSON.stringify({found:true,text:t.slice(0,2000)});}}"
         "return JSON.stringify({found:false});})()"
@@ -306,8 +304,8 @@ def probe_answer(question: str) -> None:
         time.sleep(0.6)
         try:
             argv = ["osascript", "-e", READ_SCRIPT, "--", js]
-            if DELIVERED_TAB["index"]:
-                argv.append(str(DELIVERED_TAB["index"]))
+            if DELIVERED_TAB["url"]:
+                argv.append(DELIVERED_TAB["url"])
             result = subprocess.run(
                 argv,
                 capture_output=True, timeout=20)
@@ -333,13 +331,18 @@ def probe_answer(question: str) -> None:
     with open(probe_log, "a", encoding="utf-8") as f:
         f.write("SPOKE: " + last_text + "\n")
     speech = re.sub(r"[#*`>\[\]()]", "", last_text)
+    # Status labels are for the text record; spoken aloud they sound
+    # like paperwork, so the voice drops them.
+    speech = re.sub(r"[（(]\s*(確認済み|推定|未確認)\s*[）)]", "", speech)
     speech = re.sub(r"\s+", " ", speech).strip()[:300]
     print("回答を読み上げます: " + speech[:60] + "…", flush=True)
     hud_set(state="speaking", answer=last_text)
+    SPEAKING["until"] = time.time() + max(3.0, len(speech) / 5.0 + 2.0)
     said = subprocess.run(["say", "-v", "Kyoko", speech],
                           capture_output=True, timeout=120)
     if said.returncode != 0:
         subprocess.run(["say", speech], capture_output=True, timeout=120)
+    SPEAKING["until"] = time.time() + 0.8
     hud_set(state="idle")
 
 
@@ -378,9 +381,15 @@ def deliver_question(text: str) -> None:
         "document.execCommand('selectAll',false,null);"
         "document.execCommand('insertText',false,text);"
         "}"
-        "['keydown','keypress','keyup'].forEach(function(t){"
+        "el.dispatchEvent(new KeyboardEvent('keydown',"
+        "{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true}));"
+        "setTimeout(function(){"
+        "var now=(el.tagName==='TEXTAREA'?el.value:"
+        "(el.innerText||'')).trim();"
+        "if(now===text.trim()){"
+        "['keypress','keyup'].forEach(function(t){"
         "el.dispatchEvent(new KeyboardEvent(t,{key:'Enter',code:'Enter',"
-        "keyCode:13,which:13,bubbles:true}));});"
+        "keyCode:13,which:13,bubbles:true}));});}},700);"
         "return 'sent';})()"
     )
 
@@ -399,9 +408,9 @@ def deliver_question(text: str) -> None:
             out = result.stdout.decode("utf-8", "replace").strip()
             err = result.stderr.decode("utf-8", "replace").strip()
             if "|" in out:
-                idx, _, out = out.partition("|")
-                if idx.isdigit():
-                    DELIVERED_TAB["index"] = int(idx)
+                tab_url, _, out = out.partition("|")
+                if tab_url.startswith("http"):
+                    DELIVERED_TAB["url"] = tab_url
             if result.returncode != 0 or out == "notfound":
                 print("自動の送信に失敗しました。質問はクリップボードに入っています。",
                       flush=True)
@@ -422,7 +431,33 @@ def deliver_question(text: str) -> None:
     threading.Thread(target=run, daemon=True).start()
 
 
+_LOCK_FH = None
+
+
+def acquire_single_instance() -> bool:
+    """Only one listener may run at a time. A resident (launchd) copy
+    plus a terminal copy would each deliver the same spoken question,
+    producing duplicate messages. The lock is held for the process
+    lifetime via an open file handle."""
+    global _LOCK_FH
+    import fcntl
+
+    try:
+        fh = open(os.path.join(HERE, "listener.lock"), "w")
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    fh.write(str(os.getpid()))
+    fh.flush()
+    _LOCK_FH = fh
+    return True
+
+
 def main() -> int:
+    if not acquire_single_instance():
+        print("すでに別の待機プログラムが動いています。"
+              "二重送信の原因になるので、こちらは終了します。")
+        return 0
     try:
         import sounddevice as sd
         from vosk import KaldiRecognizer, Model, SetLogLevel
@@ -456,7 +491,7 @@ def main() -> int:
     def callback(indata, frames, time_info, status):
         audio_q.put(bytes(indata))
 
-    print("バージョン: 4.0.1", flush=True)
+    print("バージョン: 4.0.5", flush=True)
     start_hud_server()
     print("HUD: http://localhost:8765 をブラウザで開くとデスクトップ表示になります")
     print("待機中…「おすみ」と話しかけてください（「ジャービス」でも反応します）。止めるときは Ctrl+C。")
@@ -486,8 +521,16 @@ def main() -> int:
     try:
         with sd.RawInputStream(samplerate=16000, blocksize=4000,
                                dtype="int16", channels=1, callback=callback):
+            guard_was_on = False
             while True:
                 data = audio_q.get()
+                if time.time() < SPEAKING["until"]:
+                    guard_was_on = True
+                    continue  # ignore our own spoken answer
+                if guard_was_on:
+                    guard_was_on = False
+                    rec.Reset()
+                    cap_rec.Reset()
                 if capturing:
                     now = time.time()
                     if cap_rec.AcceptWaveform(data):

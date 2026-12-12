@@ -35,5 +35,9 @@ if [ ! -d "$LARGE_DIR" ]; then
   rm "$LARGE_ZIP"
 fi
 
+echo "== すでに動いている待機プログラムがあれば止めます =="
+pkill -f jarvis_listener.py 2>/dev/null || true
+sleep 1
+
 echo "== 待機を開始します =="
 python3 jarvis_listener.py
